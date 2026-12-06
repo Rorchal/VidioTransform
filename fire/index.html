@@ -1,0 +1,625 @@
+<!doctype html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>文明之火</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
+  canvas { display: block; width: 100vw; height: 56.25vw; max-height: 100vh; max-width: 177.78vh;
+           position: absolute; inset: 0; margin: auto; }
+  #hint { position: fixed; bottom: 12px; width: 100%; text-align: center; color: #888;
+          font: 14px "Noto Sans CJK SC", sans-serif; pointer-events: none; }
+</style>
+</head>
+<body>
+<canvas id="c" width="1920" height="1080"></canvas>
+<div id="hint">点击画面播放（带声音）</div>
+<script>
+/*
+ * 文明之火 —— 纯代码生成的动态图形短片。
+ * 规则：每一帧都是时间 t 的纯函数 renderFrame(t)。所有随机数都来自确定性哈希，
+ * 没有计数器、没有逐帧物理模拟，所以任意一帧都可以单独重算，渲染结果可复现。
+ */
+const W = 1920, H = 1080, DURATION = 22;
+const cv = document.getElementById('c');
+const ctx = cv.getContext('2d');
+const PI = Math.PI, TAU = Math.PI * 2;
+const SERIF = '"Noto Serif CJK SC", "Noto Serif SC", serif';
+const SANS = '"Noto Sans CJK SC", "Noto Sans SC", sans-serif';
+
+// ---------------------------------------------------------------- helpers
+function hash(a, b = 0) {
+  let h = (Math.imul(a | 0, 374761393) + Math.imul(b | 0, 668265263)) | 0;
+  h = Math.imul(h ^ (h >>> 13), 1274126177);
+  h ^= h >>> 16;
+  return (h >>> 0) / 4294967296;
+}
+const clamp = (x, a = 0, b = 1) => Math.min(b, Math.max(a, x));
+const lerp = (a, b, u) => a + (b - a) * u;
+const smooth = (e0, e1, x) => { const u = clamp((x - e0) / (e1 - e0)); return u * u * (3 - 2 * u); };
+const easeOut = u => 1 - Math.pow(1 - clamp(u), 3);
+const easeInOut = u => { u = clamp(u); return u < 0.5 ? 4 * u * u * u : 1 - Math.pow(-2 * u + 2, 3) / 2; };
+// visible on [a, b] with fades of length f at both ends
+const win = (t, a, b, f = 0.7) => smooth(a, a + f, t) * (1 - smooth(b - f, b, t));
+
+// ---------------------------------------------------------------- fire sprites
+// soft radial blobs along a white -> yellow -> orange -> red palette
+const NS = 32, SPR = [];
+function firePalette(a) {
+  const st = [[0, [255, 250, 235]], [0.15, [255, 226, 140]], [0.4, [255, 160, 50]], [0.7, [235, 80, 25]], [1, [140, 30, 20]]];
+  for (let i = 1; i < st.length; i++) {
+    if (a <= st[i][0]) {
+      const [p0, c0] = st[i - 1], [p1, c1] = st[i];
+      const u = (a - p0) / (p1 - p0);
+      return c0.map((v, j) => Math.round(lerp(v, c1[j], u)));
+    }
+  }
+  return st[st.length - 1][1];
+}
+for (let i = 0; i < NS; i++) {
+  const s = document.createElement('canvas'); s.width = s.height = 128;
+  const g = s.getContext('2d');
+  const [r, gg, b] = firePalette(i / (NS - 1));
+  const grd = g.createRadialGradient(64, 64, 0, 64, 64, 64);
+  grd.addColorStop(0, `rgba(${r},${gg},${b},1)`);
+  grd.addColorStop(0.35, `rgba(${r},${gg},${b},0.55)`);
+  grd.addColorStop(1, `rgba(${r},${gg},${b},0)`);
+  g.fillStyle = grd; g.fillRect(0, 0, 128, 128);
+  SPR.push(s);
+}
+
+// film grain tiles (deterministic)
+const GRAIN = [];
+for (let k = 0; k < 4; k++) {
+  const s = document.createElement('canvas'); s.width = s.height = 256;
+  const g = s.getContext('2d'); const img = g.createImageData(256, 256);
+  for (let i = 0; i < 256 * 256; i++) {
+    const v = Math.floor(hash(i, k + 50) * 255);
+    img.data[i * 4] = img.data[i * 4 + 1] = img.data[i * 4 + 2] = v; img.data[i * 4 + 3] = 255;
+  }
+  g.putImageData(img, 0, 0);
+  GRAIN.push(s);
+}
+
+// ---------------------------------------------------------------- fire path through the film
+// the same flame travels through every scene: spark -> campfire -> lamp -> furnace -> disperses
+const FIRE_KEYS = [
+  // t,    x,    y,   scale, intensity
+  [0.0,  960,  880, 0.12, 0],
+  [0.7,  960,  880, 0.12, 0],
+  [2.6,  960,  880, 1.00, 1],
+  [3.7,  960,  880, 1.00, 1],
+  [4.8, 1240,  830, 1.05, 1],
+  [7.5, 1240,  830, 1.05, 1],
+  [8.7, 1000,  610, 0.26, 1],
+  [11.5, 1000, 610, 0.26, 1],
+  [12.7, 1250, 1110, 1.35, 0.9],
+  [15.4, 1250, 1110, 1.35, 0.9],
+  [16.6, 960,  940, 2.20, 0],
+  [99,   960,  940, 2.20, 0],
+];
+function fireState(t) {
+  for (let i = 1; i < FIRE_KEYS.length; i++) {
+    const k0 = FIRE_KEYS[i - 1], k1 = FIRE_KEYS[i];
+    if (t <= k1[0]) {
+      const u = easeInOut((t - k0[0]) / (k1[0] - k0[0]));
+      return { x: lerp(k0[1], k1[1], u), y: lerp(k0[2], k1[2], u), s: lerp(k0[3], k1[3], u), i: lerp(k0[4], k1[4], u) };
+    }
+  }
+  const k = FIRE_KEYS[FIRE_KEYS.length - 1];
+  return { x: k[1], y: k[2], s: k[3], i: k[4] };
+}
+
+function drawFire(t, f, n = 420) {
+  if (f.i <= 0.002) return;
+  const { x: cx, y: cy, s: scale, i: inten } = f;
+  ctx.save();
+  ctx.globalCompositeOperation = 'lighter';
+  // light thrown on the surroundings
+  const ar = 380 + 520 * scale;
+  const gr = ctx.createRadialGradient(cx, cy - 60 * scale, 0, cx, cy - 60 * scale, ar);
+  gr.addColorStop(0, `rgba(255,140,40,${0.30 * inten})`);
+  gr.addColorStop(0.35, `rgba(200,70,15,${0.12 * inten})`);
+  gr.addColorStop(1, 'rgba(0,0,0,0)');
+  ctx.fillStyle = gr; ctx.fillRect(cx - ar, cy - 60 * scale - ar, ar * 2, ar * 2);
+  // flame body: particles whose position is a closed-form function of age
+  // particles are grouped into 5 flickering tongues, each with its own sway and height
+  const alphaK = 0.34 * Math.min(1, 1.1 / Math.max(scale, 0.3));
+  for (let i = 0; i < n; i++) {
+    const L = 0.5 + 0.55 * hash(i, 1);
+    const tt = t + hash(i, 2) * L;
+    const k = Math.floor(tt / L);
+    const a = (tt - k * L) / L;                       // age in [0,1)
+    const r1 = hash(i * 31 + k, 3), r2 = hash(i * 17 + k, 4), r3 = hash(i * 13 + k, 5);
+    const j = i % 5;
+    const tongueX = (j - 2) * 24 * scale;
+    const tongueH = 0.75 + 0.4 * Math.sin(t * (2.3 + j * 0.7) + j * 1.9) + 0.15 * Math.sin(t * 9.1 + j);
+    const spread = (r1 - 0.5) * 2;
+    const narrowing = 1 - a * 0.8;
+    const x = cx + (tongueX + spread * 46 * scale) * narrowing
+      + Math.sin(t * (3 + j * 0.6) + j * 1.7 + a * 3) * 22 * scale * a
+      + Math.sin(t * 1.7) * 10 * scale * a * a;
+    const y = cy - a * (230 + 150 * r2) * scale * tongueH;
+    const size = (30 + 30 * r3) * scale * (1 - a * 0.6) * (0.65 + 0.35 * Math.sqrt(1 - Math.abs(spread)));
+    const ci = Math.min(NS - 1, Math.floor(clamp(0.04 + a * 1.05 + Math.abs(spread) * 0.3) * (NS - 1)));
+    ctx.globalAlpha = inten * Math.min(1, a / 0.06) * Math.pow(1 - a, 1.3) * alphaK;
+    ctx.drawImage(SPR[ci], x - size, y - size, size * 2, size * 2);
+  }
+  ctx.restore();
+}
+
+function drawEmbers(t, f, inten, n = 70) {
+  if (inten <= 0.002) return;
+  ctx.save();
+  ctx.globalCompositeOperation = 'lighter';
+  const w = 200 * f.s + 60;
+  inten *= clamp(f.s * 1.1, 0.25, 1);
+  for (let i = 0; i < n; i++) {
+    const L = 2.4 + 2.4 * hash(i, 90);
+    const tt = t + hash(i, 91) * L;
+    const k = Math.floor(tt / L);
+    const a = (tt - k * L) / L;
+    const r1 = hash(i * 7 + k, 92), r2 = hash(i * 11 + k, 93);
+    const x = f.x + (r1 - 0.5) * w + Math.sin(tt * 2 + i) * 40 * a + (r2 - 0.5) * 220 * a;
+    const y = f.y - 60 * f.s - a * (520 + 380 * r2);
+    const s = (2 + 3.5 * r2) * (1 - a * 0.7);
+    ctx.globalAlpha = clamp(inten) * Math.sin(PI * a) * (0.55 + 0.45 * Math.sin(tt * 19 + i));
+    const sp = SPR[Math.min(NS - 1, 3 + Math.floor(a * 18))];
+    ctx.drawImage(sp, x - s * 4, y - s * 4, s * 8, s * 8);
+  }
+  ctx.restore();
+}
+
+// ---------------------------------------------------------------- text
+function revealTitle(t, text, cx, y, size, t0, step, tOut, opts = {}) {
+  const weight = opts.weight || 700, gap = size * (opts.gap ?? 0.18);
+  ctx.save();
+  ctx.font = `${weight} ${size}px ${SERIF}`;
+  ctx.textBaseline = 'alphabetic';
+  const ws = [...text].map(ch => ctx.measureText(ch).width);
+  const total = ws.reduce((p, v) => p + v, 0) + gap * (ws.length - 1);
+  let x = cx - total / 2;
+  [...text].forEach((ch, i) => {
+    const a = smooth(t0 + i * step, t0 + i * step + 0.9, t) * (1 - smooth(tOut, tOut + 0.8, t));
+    if (a > 0.003) {
+      const grd = ctx.createLinearGradient(0, y - size * 0.85, 0, y + size * 0.1);
+      grd.addColorStop(0, '#fff7e0'); grd.addColorStop(0.55, '#ffc76a'); grd.addColorStop(1, '#e0782c');
+      ctx.globalAlpha = a;
+      ctx.filter = `blur(${((1 - a) * 14).toFixed(2)}px)`;
+      ctx.shadowColor = 'rgba(255,120,30,0.75)';
+      ctx.shadowBlur = 42 * a;
+      ctx.fillStyle = grd;
+      ctx.fillText(ch, x, y + (1 - a) * 24);
+    }
+    x += ws[i] + gap;
+  });
+  ctx.restore();
+}
+
+function spacedText(t, text, cx, y, size, alpha, spacing, color = 'rgba(255,225,190,0.8)', weight = 300) {
+  if (alpha <= 0.003) return;
+  ctx.save();
+  ctx.font = `${weight} ${size}px ${SANS}`;
+  ctx.letterSpacing = `${spacing}px`;
+  ctx.textAlign = 'center';
+  ctx.globalAlpha = alpha;
+  ctx.fillStyle = color;
+  ctx.fillText(text, cx + spacing / 2, y);
+  ctx.restore();
+}
+
+// lower-left caption: year / title / line of copy, with a gold rule
+function caption(t, t0, t1, year, title, sub) {
+  const a = win(t, t0, t1, 0.7);
+  if (a <= 0.003) return;
+  const x = 160, y = 800;
+  const k1 = easeOut((t - t0) / 1.1), k2 = easeOut((t - t0 - 0.15) / 1.1), k3 = easeOut((t - t0 - 0.3) / 1.1);
+  ctx.save();
+  ctx.globalAlpha = a;
+  ctx.fillStyle = 'rgba(255,190,90,0.9)';
+  ctx.fillRect(x, y - 130, 3, 200 * k1);
+  ctx.font = `300 28px ${SANS}`; ctx.letterSpacing = '6px'; ctx.fillStyle = '#ffbe5a';
+  ctx.globalAlpha = a * k1;
+  ctx.fillText(year, x + 34, y - 86 + (1 - k1) * 20);
+  ctx.letterSpacing = '4px';
+  ctx.font = `700 80px ${SERIF}`; ctx.fillStyle = '#fff6ea';
+  ctx.shadowColor = 'rgba(255,140,40,0.55)'; ctx.shadowBlur = 26;
+  ctx.globalAlpha = a * k2;
+  ctx.fillText(title, x + 30, y + 10 + (1 - k2) * 30);
+  ctx.shadowBlur = 0;
+  ctx.letterSpacing = '2px';
+  ctx.font = `300 32px ${SANS}`; ctx.fillStyle = 'rgba(255,240,225,0.75)';
+  ctx.globalAlpha = a * k3;
+  ctx.fillText(sub, x + 34, y + 66 + (1 - k3) * 36);
+  ctx.restore();
+}
+
+// ---------------------------------------------------------------- scene props
+function drawLog(cx, cy, len, th, ang, glow) {
+  ctx.save(); ctx.translate(cx, cy); ctx.rotate(ang);
+  const g = ctx.createLinearGradient(0, -th / 2, 0, th / 2);
+  g.addColorStop(0, '#7a4a26'); g.addColorStop(0.35, '#3d2412'); g.addColorStop(1, '#120a05');
+  ctx.fillStyle = g;
+  ctx.beginPath(); ctx.roundRect(-len / 2, -th / 2, len, th, th / 2); ctx.fill();
+  ctx.fillStyle = '#6a4424';
+  ctx.beginPath(); ctx.ellipse(len / 2 - th * 0.2, 0, th * 0.2, th / 2 - 3, 0, 0, TAU); ctx.fill();
+  ctx.strokeStyle = 'rgba(40,20,10,0.9)'; ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.ellipse(len / 2 - th * 0.2, 0, th * 0.1, th / 4, 0, 0, TAU); ctx.stroke();
+  ctx.globalCompositeOperation = 'lighter';
+  const eg = ctx.createRadialGradient(0, -th * 0.25, 0, 0, -th * 0.25, len * 0.45);
+  eg.addColorStop(0, `rgba(255,140,40,${0.55 * glow})`); eg.addColorStop(1, 'rgba(255,90,20,0)');
+  ctx.fillStyle = eg;
+  ctx.beginPath(); ctx.roundRect(-len / 2, -th / 2, len, th, th / 2); ctx.fill();
+  ctx.restore();
+}
+
+function drawCampfire(t, cx, cy, a, glow) {
+  if (a <= 0.003) return;
+  ctx.save(); ctx.globalAlpha = a;
+  // stones ring
+  for (let i = 0; i < 11; i++) {
+    const ang = PI + (i / 10) * PI;   // back half first
+    const sx = cx + Math.cos(ang) * 240, sy = cy + 40 + Math.sin(ang) * 44;
+    drawStone(sx, sy, 24 + 10 * hash(i, 7), glow, i);
+  }
+  drawLog(cx - 10, cy + 6, 400, 46, 0.30, glow);
+  drawLog(cx + 10, cy + 6, 400, 46, -0.30, glow);
+  drawLog(cx, cy + 26, 330, 42, 0.04, glow);
+  for (let i = 0; i < 11; i++) {
+    const ang = (i / 10) * PI;        // front half on top
+    const sx = cx + Math.cos(ang) * 250, sy = cy + 40 + Math.sin(ang) * 50;
+    drawStone(sx, sy, 28 + 12 * hash(i, 8), glow, i + 20);
+  }
+  ctx.restore();
+}
+function drawStone(x, y, r, glow, seed) {
+  ctx.save();
+  const g = ctx.createRadialGradient(x - r * 0.2, y - r * 0.5, r * 0.1, x, y, r * 1.1);
+  g.addColorStop(0, `rgb(${70 + 40 * glow | 0},${46 + 20 * glow | 0},${34})`);
+  g.addColorStop(0.55, '#1e1511'); g.addColorStop(1, '#080505');
+  ctx.fillStyle = g;
+  ctx.beginPath(); ctx.ellipse(x, y, r, r * (0.55 + 0.15 * hash(seed, 3)), (hash(seed, 4) - 0.5) * 0.5, 0, TAU); ctx.fill();
+  ctx.restore();
+}
+
+function drawLamp(cx, cy, s, a, glow) {
+  if (a <= 0.003) return;
+  ctx.save(); ctx.globalAlpha = a; ctx.translate(cx, cy); ctx.scale(s, s);
+  // table reflection
+  ctx.save(); ctx.globalCompositeOperation = 'lighter';
+  const tg = ctx.createRadialGradient(150, 100, 0, 150, 100, 520);
+  tg.addColorStop(0, `rgba(255,150,60,${0.22 * glow})`); tg.addColorStop(1, 'rgba(255,120,40,0)');
+  ctx.translate(150, 100); ctx.scale(1, 0.16); ctx.translate(-150, -100);
+  ctx.fillStyle = tg; ctx.fillRect(-400, -420, 1100, 1040);
+  ctx.restore();
+  // foot
+  ctx.fillStyle = '#0d0805';
+  ctx.beginPath(); ctx.ellipse(215, 92, 80, 12, 0, 0, TAU); ctx.fill();
+  // body
+  ctx.beginPath();
+  ctx.moveTo(-6, -4);
+  ctx.bezierCurveTo(40, -6, 70, -18, 110, -30);
+  ctx.bezierCurveTo(170, -50, 300, -48, 340, -20);
+  ctx.bezierCurveTo(372, 0, 362, 40, 320, 62);
+  ctx.bezierCurveTo(260, 94, 160, 94, 110, 72);
+  ctx.bezierCurveTo(70, 54, 30, 22, -6, 8);
+  ctx.closePath();
+  const g = ctx.createLinearGradient(0, -50, 0, 95);
+  g.addColorStop(0, '#6b4426'); g.addColorStop(0.5, '#3b2414'); g.addColorStop(1, '#140b06');
+  ctx.fillStyle = g; ctx.fill();
+  ctx.save(); ctx.clip();
+  const rg = ctx.createRadialGradient(0, -10, 0, 0, -10, 300);
+  rg.addColorStop(0, `rgba(255,170,80,${0.6 * glow})`); rg.addColorStop(1, 'rgba(255,120,40,0)');
+  ctx.globalCompositeOperation = 'lighter';
+  ctx.fillStyle = rg; ctx.fillRect(-20, -80, 420, 200);
+  // decorative band
+  ctx.strokeStyle = 'rgba(255,200,120,0.25)'; ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.moveTo(120, 10); ctx.bezierCurveTo(200, 30, 290, 28, 352, 6); ctx.stroke();
+  ctx.restore();
+  ctx.strokeStyle = 'rgba(255,190,110,0.55)'; ctx.lineWidth = 2.2; ctx.stroke();
+  // fill hole
+  ctx.beginPath(); ctx.ellipse(232, -42, 40, 9, 0, 0, TAU);
+  ctx.fillStyle = '#0c0604'; ctx.fill();
+  ctx.strokeStyle = 'rgba(255,190,110,0.4)'; ctx.lineWidth = 2; ctx.stroke();
+  // handle
+  ctx.beginPath(); ctx.moveTo(340, -14); ctx.bezierCurveTo(424, -44, 434, 44, 352, 42);
+  ctx.lineWidth = 15; ctx.strokeStyle = '#2c1a0e'; ctx.stroke();
+  ctx.lineWidth = 2; ctx.strokeStyle = 'rgba(255,190,110,0.35)'; ctx.stroke();
+  // wick
+  ctx.fillStyle = '#1a0d06'; ctx.fillRect(-4, -8, 10, 10);
+  ctx.restore();
+}
+
+function verticalVerse(t, a) {
+  if (a <= 0.003) return;
+  const cols = [['以', '火', '为', '光'], ['以', '光', '书', '文']];
+  const xs = [1680, 1560];
+  ctx.save();
+  ctx.font = `600 70px ${SERIF}`;
+  ctx.textAlign = 'center';
+  cols.forEach((col, j) => col.forEach((ch, i) => {
+    const tr = 8.9 + (j * 4 + i) * 0.24;
+    const k = smooth(tr, tr + 0.8, t) * a;
+    if (k <= 0.003) return;
+    ctx.globalAlpha = k;
+    ctx.filter = `blur(${((1 - k) * 10).toFixed(2)}px)`;
+    ctx.shadowColor = 'rgba(255,150,60,0.6)'; ctx.shadowBlur = 24;
+    ctx.fillStyle = '#ffe2b0';
+    ctx.fillText(ch, xs[j], 360 + i * 96 + (1 - k) * 16);
+  }));
+  // red seal
+  const k = smooth(11.0, 11.5, t) * a;
+  if (k > 0.003) {
+    ctx.filter = 'none'; ctx.shadowBlur = 0;
+    ctx.globalAlpha = k * 0.92;
+    ctx.translate(1560, 778); ctx.rotate(-0.04); ctx.scale(1.3 - 0.3 * k, 1.3 - 0.3 * k);
+    ctx.fillStyle = '#b8282a';
+    ctx.beginPath(); ctx.roundRect(-34, -34, 68, 68, 6); ctx.fill();
+    ctx.fillStyle = '#ffeede'; ctx.font = `700 46px ${SERIF}`; ctx.textBaseline = 'middle';
+    ctx.fillText('火', 0, 3);
+  }
+  ctx.restore();
+}
+
+function gearPath(R, n) {
+  const m = 2 * R / n, ro = R + 0.9 * m, ri = R - 1.15 * m, da = TAU / n;
+  ctx.beginPath();
+  for (let i = 0; i < n; i++) {
+    const c = i * da;
+    const pts = [[ri, c - da * 0.5], [ri, c - da * 0.28], [ro, c - da * 0.15], [ro, c + da * 0.15], [ri, c + da * 0.28]];
+    pts.forEach(([r, a], k) => {
+      const x = r * Math.cos(a), y = r * Math.sin(a);
+      if (i === 0 && k === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+    });
+  }
+  ctx.closePath();
+  // hub hole and lightening windows (cut with even-odd)
+  ctx.moveTo(R * 0.16, 0); ctx.arc(0, 0, R * 0.16, 0, TAU);
+  const nw = n >= 16 ? 6 : 4;
+  for (let w = 0; w < nw; w++) {
+    const a = (w / nw) * TAU, wx = Math.cos(a) * R * 0.56, wy = Math.sin(a) * R * 0.56;
+    ctx.moveTo(wx + R * 0.2, wy); ctx.arc(wx, wy, R * 0.2, 0, TAU);
+  }
+}
+function drawGear(cx, cy, R, n, ang, glow) {
+  ctx.save(); ctx.translate(cx, cy); ctx.rotate(ang);
+  gearPath(R, n);
+  const g = ctx.createLinearGradient(-R, -R, R, R);
+  g.addColorStop(0, '#3a302a'); g.addColorStop(0.5, '#1b1512'); g.addColorStop(1, '#0d0a08');
+  ctx.fillStyle = g; ctx.fill('evenodd');
+  ctx.shadowColor = `rgba(255,140,50,${0.8 * glow})`; ctx.shadowBlur = 18;
+  ctx.strokeStyle = `rgba(255,170,90,${0.75 * glow})`; ctx.lineWidth = 2.2; ctx.stroke();
+  ctx.shadowBlur = 0;
+  ctx.beginPath(); ctx.arc(0, 0, R * 0.3, 0, TAU);
+  ctx.strokeStyle = `rgba(255,190,120,${0.35 * glow})`; ctx.lineWidth = 2; ctx.stroke();
+  ctx.restore();
+}
+function drawGears(t, a) {
+  if (a <= 0.003) return;
+  ctx.save(); ctx.globalAlpha = a;
+  const c1 = [1250, 500], R1 = 200, n1 = 24;
+  const a1 = 0.55 * t;
+  const train = [[12, -0.62], [16, 2.35]];
+  train.forEach(([n2, th]) => {
+    const R2 = R1 * n2 / n1, d = R1 + R2;
+    const cx = c1[0] + Math.cos(th) * d, cy = c1[1] + Math.sin(th) * d;
+    const a2 = th + PI - PI / n2 - (a1 - th) * n1 / n2;
+    drawGear(cx, cy, R2, n2, a2, a);
+  });
+  drawGear(c1[0], c1[1], R1, n1, a1, a);
+  ctx.restore();
+}
+
+// ---------------------------------------------------------------- planet of lights
+const PLANET = (() => {
+  const hubs = [], pts = [], links = [];
+  const norm = v => { const l = Math.hypot(v[0], v[1], v[2]); return [v[0] / l, v[1] / l, v[2] / l]; };
+  for (let c = 0; c < 64; c++) {
+    const y = 0.74 + 0.25 * hash(c, 301);
+    const rr = Math.sqrt(1 - y * y);
+    const ang = PI / 2 + (hash(c, 201) * 2 - 1) * 1.45;
+    hubs.push({ v: [rr * Math.cos(ang), y, rr * Math.sin(ang)], size: 0.3 + 0.7 * hash(c, 401) });
+  }
+  const origin = norm([0, 0.84, 0.54]);
+  const angDist = (a, b) => Math.acos(clamp(a[0] * b[0] + a[1] * b[1] + a[2] * b[2], -1, 1));
+  hubs.forEach((h, c) => {
+    h.on = 16.5 + Math.min(angDist(h.v, origin), 0.9) * 2.6 + hash(c, 501) * 0.3;
+    const count = 6 + Math.floor(h.size * 26);
+    for (let k = 0; k < count; k++) {
+      const sp = 0.006 + 0.03 * h.size * hash(c * 97 + k, 601);
+      const ang = hash(c * 97 + k, 602) * TAU;
+      const v = norm([h.v[0] + Math.cos(ang) * sp, h.v[1] + Math.sin(ang) * sp * 0.6, h.v[2] + Math.sin(ang) * sp]);
+      pts.push({ v, on: h.on + hash(c * 97 + k, 603) * 0.5, b: hash(c * 97 + k, 604), c: Math.floor(hash(c * 97 + k, 605) * 6) });
+    }
+  });
+  for (let i = 0; i < hubs.length; i++) for (let j = i + 1; j < hubs.length; j++) {
+    if (angDist(hubs[i].v, hubs[j].v) < 0.3 && hash(i * 64 + j, 701) < 0.55)
+      links.push({ i, j, on: Math.max(hubs[i].on, hubs[j].on) + 0.25, ph: hash(i * 64 + j, 702) });
+  }
+  return { hubs, pts, links };
+})();
+
+function drawStars(t, a) {
+  if (a <= 0.003) return;
+  ctx.save(); ctx.fillStyle = '#ffffff';
+  for (let i = 0; i < 260; i++) {
+    const x = hash(i, 801) * W, y = hash(i, 802) * H * 0.8, s = 0.6 + 1.6 * hash(i, 803) ** 3;
+    ctx.globalAlpha = a * (0.25 + 0.6 * hash(i, 804)) * (0.7 + 0.3 * Math.sin(t * (1 + 2 * hash(i, 805)) + i));
+    ctx.fillRect(x, y, s, s);
+  }
+  ctx.restore();
+}
+
+function drawPlanet(t, a) {
+  if (a <= 0.003) return;
+  const R = 1500, cx = 960;
+  const cy = lerp(2950, 2240, easeOut((t - 15.8) / 2.4));
+  const phi = 0.045 * (t - 16);
+  const cphi = Math.cos(phi), sphi = Math.sin(phi);
+  const proj = v => {
+    const X = v[0] * cphi + v[2] * sphi, Z = -v[0] * sphi + v[2] * cphi;
+    return [cx + X * R, cy - v[1] * R, Z];
+  };
+  ctx.save(); ctx.globalAlpha = a;
+  // night side body
+  const g = ctx.createRadialGradient(cx, cy - R * 0.7, R * 0.1, cx, cy, R);
+  g.addColorStop(0, '#0b1934'); g.addColorStop(0.75, '#060c1c'); g.addColorStop(1, '#0c1d40');
+  ctx.beginPath(); ctx.arc(cx, cy, R, 0, TAU); ctx.fillStyle = g; ctx.fill();
+  ctx.globalCompositeOperation = 'lighter';
+  // atmosphere limb
+  const at = ctx.createRadialGradient(cx, cy, R * 0.9, cx, cy, R * 1.075);
+  at.addColorStop(0, 'rgba(60,120,255,0)');
+  at.addColorStop(0.55, 'rgba(110,180,255,0.42)');
+  at.addColorStop(0.68, 'rgba(70,140,255,0.2)');
+  at.addColorStop(1, 'rgba(40,90,255,0)');
+  ctx.fillStyle = at; ctx.beginPath(); ctx.arc(cx, cy, R * 1.075, 0, TAU); ctx.fill();
+  // dawn glow on the horizon
+  const da = 0.42, dx = cx + Math.sin(da) * R, dy = cy - Math.cos(da) * R;
+  const dg = ctx.createRadialGradient(dx, dy, 0, dx, dy, 700);
+  dg.addColorStop(0, 'rgba(255,190,120,0.55)'); dg.addColorStop(0.3, 'rgba(255,120,60,0.18)'); dg.addColorStop(1, 'rgba(255,90,40,0)');
+  ctx.save(); ctx.translate(dx, dy); ctx.rotate(da); ctx.scale(1, 0.22); ctx.translate(-dx, -dy);
+  ctx.fillStyle = dg; ctx.fillRect(dx - 700, dy - 700, 1400, 1400);
+  ctx.restore();
+  // links between cities, with travelling pulses
+  ctx.lineWidth = 1.3;
+  PLANET.links.forEach(l => {
+    const k = smooth(l.on, l.on + 0.6, t);
+    if (k <= 0) return;
+    const p = proj(PLANET.hubs[l.i].v), q = proj(PLANET.hubs[l.j].v);
+    if (p[2] < 0.05 || q[2] < 0.05) return;
+    const mx = (p[0] + q[0]) / 2, my = (p[1] + q[1]) / 2 - Math.hypot(q[0] - p[0], q[1] - p[1]) * 0.28;
+    const depth = Math.min(p[2], q[2]);
+    ctx.globalAlpha = a * k * (0.15 + 0.35 * depth);
+    ctx.strokeStyle = 'rgb(255,200,130)';
+    ctx.beginPath(); ctx.moveTo(p[0], p[1]); ctx.quadraticCurveTo(mx, my, q[0], q[1]); ctx.stroke();
+    const u = (t * 0.45 + l.ph) % 1;
+    const bx = (1 - u) * (1 - u) * p[0] + 2 * (1 - u) * u * mx + u * u * q[0];
+    const by = (1 - u) * (1 - u) * p[1] + 2 * (1 - u) * u * my + u * u * q[1];
+    ctx.globalAlpha = a * k * (0.5 + 0.5 * depth);
+    ctx.drawImage(SPR[2], bx - 9, by - 9, 18, 18);
+  });
+  // city lights
+  PLANET.pts.forEach((p, idx) => {
+    const k = smooth(p.on, p.on + 0.45, t);
+    if (k <= 0) return;
+    const [sx, sy, Z] = proj(p.v);
+    if (Z < 0.02 || sy > H + 20 || sx < -20 || sx > W + 20) return;
+    const s = (2 + 5 * p.b * p.b) * (0.35 + 0.65 * Z);
+    ctx.globalAlpha = a * k * (0.45 + 0.55 * Z) * (0.85 + 0.15 * Math.sin(t * 7 + idx));
+    ctx.drawImage(SPR[3 + p.c], sx - s * 3, sy - s * 3, s * 6, s * 6);
+  });
+  ctx.restore();
+}
+
+// ---------------------------------------------------------------- frame
+function renderFrame(t) {
+  const f = fireState(t);
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.globalAlpha = 1; ctx.globalCompositeOperation = 'source-over'; ctx.filter = 'none';
+  ctx.fillStyle = '#050306'; ctx.fillRect(0, 0, W, H);
+
+  // slow camera push-in for the whole film
+  const z = 1 + 0.035 * easeInOut(t / DURATION);
+  ctx.setTransform(z, 0, 0, z, W / 2 * (1 - z), H / 2 * (1 - z));
+
+  // backgrounds: warm firelit room, then deep space
+  const warm = 1 - smooth(15.6, 17.0, t);
+  if (warm > 0) {
+    const g = ctx.createRadialGradient(f.x, f.y - 220, 0, f.x, f.y - 220, 1400);
+    g.addColorStop(0, `rgba(80,32,12,${warm * (0.15 + 0.85 * f.i)})`);
+    g.addColorStop(0.5, `rgba(32,13,6,${warm * 0.7})`);
+    g.addColorStop(1, 'rgba(5,3,6,0)');
+    ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+  }
+  const space = smooth(15.6, 17.2, t);
+  if (space > 0) {
+    const g = ctx.createLinearGradient(0, 0, 0, H);
+    g.addColorStop(0, `rgba(2,4,12,${space})`); g.addColorStop(1, `rgba(8,18,40,${space})`);
+    ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+    drawStars(t, space);
+  }
+
+  // scene props behind the flame
+  const s2 = win(t, 3.9, 8.4, 0.9), s3 = win(t, 7.9, 12.4, 0.9), s4 = win(t, 11.9, 16.3, 0.9);
+  drawCampfire(t, 1240, 830, s2, f.i);
+  drawLamp(1000, 610, 1.0, s3, f.i);
+
+  // spark that starts it all
+  const spark = win(t, 0.3, 2.2, 0.5);
+  if (spark > 0) {
+    ctx.save(); ctx.globalCompositeOperation = 'lighter';
+    const s = 10 + 26 * smooth(0.3, 1.4, t) + 4 * Math.sin(t * 22);
+    ctx.globalAlpha = spark; ctx.drawImage(SPR[0], 960 - s, 880 - s, s * 2, s * 2);
+    ctx.globalAlpha = spark * 0.5; ctx.drawImage(SPR[6], 960 - s * 4, 880 - s * 4, s * 8, s * 8);
+    ctx.restore();
+  }
+
+  drawFire(t, f);
+  const emb = smooth(1.6, 3.2, t) * (1 - smooth(16.8, 17.8, t)) + 1.2 * win(t, 15.2, 17.2, 0.8);
+  drawEmbers(t, f, emb, 80);
+  drawGears(t, s4);
+
+  // planet of lights
+  drawPlanet(t, smooth(15.8, 16.8, t));
+
+  // typography
+  revealTitle(t, '文明之火', 960, 380, 160, 1.5, 0.2, 3.5);
+  spacedText(t, 'THE  FIRE  OF  CIVILIZATION', 960, 470, 26, win(t, 2.4, 4.2, 0.8) * 0.85, 12);
+  caption(t, 4.4, 8.0, '数十万年前', '钻木取火', '人类第一次掌控了火，从此告别了黑夜');
+  verticalVerse(t, s3);
+  caption(t, 8.5, 12.0, '约五千年前', '灯火与文字', '火光延长了白昼，人们在灯下写下文字');
+  caption(t, 12.5, 16.0, '1769 年', '蒸汽机', '火变成了力量，推动了工业革命');
+  caption(t, 16.6, 19.0, '1879 年 — 今天', '万家灯火', '火化作电流，点亮了整个星球');
+  spacedText(t, '文明之火', 960, 330, 30, win(t, 19.3, 22.5, 0.8), 18, 'rgba(255,200,130,0.9)');
+  revealTitle(t, '生生不息', 960, 490, 150, 19.5, 0.22, 99, { gap: 0.3 });
+  spacedText(t, 'THE  FIRE  NEVER  GOES  OUT', 960, 580, 24, win(t, 20.2, 22.5, 0.8) * 0.8, 10);
+
+  // finishing: vignette, grain, fades
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  const vg = ctx.createRadialGradient(W / 2, H / 2, H * 0.35, W / 2, H / 2, H * 1.05);
+  vg.addColorStop(0, 'rgba(0,0,0,0)'); vg.addColorStop(1, 'rgba(0,0,0,0.65)');
+  ctx.fillStyle = vg; ctx.fillRect(0, 0, W, H);
+  ctx.save();
+  ctx.globalAlpha = 0.045;
+  ctx.fillStyle = ctx.createPattern(GRAIN[Math.floor(t * 24) % 4], 'repeat');
+  ctx.fillRect(0, 0, W, H);
+  ctx.restore();
+  const black = (1 - smooth(0, 0.4, t)) + smooth(21.0, 22.0, t);
+  if (black > 0) { ctx.globalAlpha = clamp(black); ctx.fillStyle = '#000'; ctx.fillRect(0, 0, W, H); ctx.globalAlpha = 1; }
+}
+
+// ---------------------------------------------------------------- boot
+window.renderFrame = renderFrame;
+window.DURATION = DURATION;
+const params = new URLSearchParams(location.search);
+(async () => {
+  try {
+    await Promise.all([
+      document.fonts.load(`700 80px ${SERIF}`), document.fonts.load(`600 70px ${SERIF}`),
+      document.fonts.load(`300 30px ${SANS}`)]);
+  } catch (e) { /* system fonts still render */ }
+  renderFrame(0);
+  window.__ready = true;
+  if (params.has('render')) { document.getElementById('hint').remove(); return; }
+  // interactive playback: click to start with sound, click again to restart
+  renderFrame(1.0);
+  let start = null, audio = null;
+  cv.addEventListener('click', () => {
+    if (!audio) { audio = new Audio('audio.wav'); }
+    audio.currentTime = 0; audio.play().catch(() => {});
+    start = performance.now();
+    document.getElementById('hint').style.display = 'none';
+  });
+  const loop = now => {
+    if (start !== null) {
+      const t = (now - start) / 1000;
+      renderFrame(Math.min(t, DURATION));
+    }
+    requestAnimationFrame(loop);
+  };
+  requestAnimationFrame(loop);
+})();
+</script>
+</body>
+</html>
