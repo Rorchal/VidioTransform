@@ -47,7 +47,7 @@ const AUDIO = path.join(__dirname, 'audio.wav');
   const total = Math.round(duration * FPS);
   const args = ['-y', '-loglevel', 'error', '-f', 'image2pipe', '-framerate', String(FPS), '-i', '-'];
   if (fs.existsSync(AUDIO)) args.push('-i', AUDIO);
-  args.push('-c:v', 'libx264', '-preset', 'slow', '-crf', '17', '-pix_fmt', 'yuv420p');
+  args.push('-c:v', 'libx264', '-preset', 'slow', '-crf', String(process.env.CRF || 22), '-pix_fmt', 'yuv420p');
   if (fs.existsSync(AUDIO)) args.push('-c:a', 'aac', '-b:a', '192k', '-shortest');
   args.push('-movflags', '+faststart', OUT);
   const ff = spawn('ffmpeg', args, { stdio: ['pipe', 'inherit', 'inherit'] });
