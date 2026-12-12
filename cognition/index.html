@@ -1,0 +1,468 @@
+<!doctype html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>前因后果</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
+  canvas { display: block; height: 100vh; width: 56.25vh; max-width: 100vw; max-height: 177.78vw;
+           position: absolute; inset: 0; margin: auto; }
+  #hint { position: fixed; bottom: 10px; width: 100%; text-align: center; color: #777;
+          font: 13px "Noto Sans CJK SC", sans-serif; pointer-events: none; }
+</style>
+</head>
+<body>
+<canvas id="c" width="1080" height="1920"></canvas>
+<div id="hint">点击画面播放（带声音）</div>
+<script>
+/*
+ * 竖屏认知类文字视频。每一帧都是时间 t 的纯函数 renderFrame(t)。
+ * 文案、节奏都在 BEATS 里；时间轴由字数自动算出，并导出给配乐脚本使用。
+ */
+const W = 1080, H = 1920;
+const cv = document.getElementById('c');
+const ctx = cv.getContext('2d');
+const TAU = Math.PI * 2;
+const SANS = '"Noto Sans CJK SC", "Noto Sans SC", sans-serif';
+const YEL = '#FFD24A', RED = '#FF5252', INK = '#F4F2EC';
+
+// ------------------------------------------------------------- script
+// scene: feed (刷信息流) | lens (取景框只拍一角) | reveal (取景框放大看全貌) | list | calm | dark | punch
+const BEATS = [
+  { scene: 'feed', cy: 860, lines: [
+    { t: '我们每天刷到的东西，' },
+    { t: '都没有前因后果。', hl: ['前因后果'] } ] },
+  { scene: 'feed', cy: 860, lines: [
+    { t: '你看到的，' },
+    { t: '是别人想让你看到的。', hl: ['别人想让你'] } ] },
+  { scene: 'lens', cy: 760, lines: [
+    { t: '报道的人想从这个角度讲，', hl: ['这个角度'] },
+    { t: '他就写这个角度的文章，' },
+    { t: '拍这个角度的视频，' },
+    { t: '发出来。' } ] },
+  { scene: 'lens', cy: 800, lines: [
+    { t: '你看到的，' },
+    { t: '就只剩这一个角度。', hl: ['一个角度'] } ] },
+  { scene: 'reveal', cy: 860, hold: 1.3, lines: [
+    { t: '但真实的世界，' },
+    { t: '真的是这样吗？', big: true, hl: ['真的'] } ] },
+  { scene: 'list', title: '我现在的看法是：', items: [
+    { t: '完整的前因后果' },
+    { t: '完整的信息' },
+    { t: '一个真实的案例' },
+    { t: '当事人自己是怎么想的' },
+    { t: '再加上你自己的思考' } ],
+    sub: '把自己代入进去，去对比，去比较。' },
+  { scene: 'calm', cy: 860, hold: 1.4, lines: [
+    { t: '这种东西，' },
+    { t: '才有价值。', big: true, hl: ['才有价值'] } ] },
+  { scene: 'calm', cy: 860, lines: [
+    { t: '那事后的解释呢？', hl: ['事后的解释'] },
+    { t: '我以前觉得有价值。' } ] },
+  { scene: 'dark', cy: 860, hold: 1.2, lines: [
+    { t: '后来我发现，' },
+    { t: '事后的解释，' },
+    { t: '毛都不是。', big: true, hl: ['毛都不是'], shake: true } ] },
+  { scene: 'punch', cy: 860, hold: 2.0, last: true, lines: [
+    { t: '你想怎么解释，' },
+    { t: '都能说得通，' },
+    { t: '有个屁用！', punch: true } ] },
+];
+
+// ------------------------------------------------------------- helpers
+function hash(a, b = 0) {
+  let h = (Math.imul(a | 0, 374761393) + Math.imul(b | 0, 668265263)) | 0;
+  h = Math.imul(h ^ (h >>> 13), 1274126177); h ^= h >>> 16;
+  return (h >>> 0) / 4294967296;
+}
+const clamp = (x, a = 0, b = 1) => Math.min(b, Math.max(a, x));
+const lerp = (a, b, u) => a + (b - a) * u;
+const smooth = (e0, e1, x) => { const u = clamp((x - e0) / (e1 - e0)); return u * u * (3 - 2 * u); };
+const easeOut = u => 1 - Math.pow(1 - clamp(u), 3);
+const easeBack = u => { u = clamp(u); const c = 1.7; return 1 + (c + 1) * Math.pow(u - 1, 3) + c * Math.pow(u - 1, 2); };
+const win = (t, a, b, f = 0.4) => smooth(a - f, a, t) * (1 - smooth(b, b + f, t));
+const PUNCT = '，。？！：、';
+
+// ------------------------------------------------------------- layout + timeline
+const X0 = 104, MAXW = 872;
+const SIZE = { item: 62, sub: 46 };
+const CPS = 6.4;                       // reading speed, characters per second
+let TL = null;
+
+function wrapLine(text, size, weight) {
+  ctx.font = `${weight} ${size}px ${SANS}`;
+  const rows = [[]]; let w = 0;
+  for (const ch of text) {
+    const cw = ctx.measureText(ch).width;
+    if (w + cw > MAXW && !PUNCT.includes(ch) && rows[rows.length - 1].length) { rows.push([]); w = 0; }
+    rows[rows.length - 1].push({ ch, w: cw }); w += cw;
+  }
+  return rows;
+}
+function hlMask(text, hl = []) {
+  const m = new Array([...text].length).fill(false);
+  hl.forEach(k => { const i = [...text].join('').indexOf(k); if (i >= 0) for (let j = 0; j < [...k].length; j++) m[i + j] = true; });
+  return m;
+}
+
+function buildTimeline() {
+  let t = 0.5;
+  const beats = [], events = [];
+  for (const b of BEATS) {
+    const beat = { scene: b.scene, start: t, rows: [], last: !!b.last };
+    if (b.items) {
+      // list: title, numbered items, closing line
+      const rows = [];
+      rows.push({ kind: 'title', text: b.title, at: t, size: 84, weight: 700 });
+      events.push({ t, kind: 'line' });
+      t += 1.2;
+      b.items.forEach((it, i) => {
+        rows.push({ kind: 'item', idx: i, text: it.t, at: t, size: SIZE.item, weight: 700 });
+        events.push({ t, kind: 'item' });
+        t += 0.5 + [...it.t].length / CPS * 0.75;
+      });
+      rows.push({ kind: 'sub', text: b.sub, at: t, size: SIZE.sub, weight: 400 });
+      events.push({ t, kind: 'line' });
+      t += 0.3 + [...b.sub].length / CPS + 1.2;
+      // vertical layout
+      let y = 560;
+      rows.forEach(r => {
+        if (r.kind === 'title') { r.y = y; y += 190; }
+        else if (r.kind === 'item') { r.y = y; y += 132; }
+        else { y += 40; r.y = y; }
+      });
+      beat.rows = rows; beat.list = true;
+    } else {
+      const blocks = [];
+      // largest size at which every line of this beat fits on one row (trailing punctuation may overhang)
+      const fit = (txt, weight, cap) => {
+        ctx.font = `${weight} 100px ${SANS}`;
+        return Math.min(cap, Math.floor(MAXW * 100 / ctx.measureText(txt.replace(/[，。？！：]$/, '')).width));
+      };
+      const normSize = Math.min(92, ...b.lines.filter(l => !l.big && !l.punch).map(l => fit(l.t, 700, 92)));
+      for (const L of b.lines) {
+        const kind = L.punch ? 'punch' : L.big ? 'big' : 'normal';
+        const weight = kind === 'normal' ? 700 : 900;
+        const size = kind === 'normal' ? normSize : fit(L.t, 900, kind === 'punch' ? 184 : 150);
+        const mask = hlMask(L.t, L.hl);
+        const rows = wrapLine(L.t, size, weight);
+        let ci = 0;
+        rows.forEach(r => r.forEach(c => { c.hl = mask[ci++]; }));
+        blocks.push({ kind, size, weight, rows, at: t, shake: !!L.shake, punch: !!L.punch });
+        events.push({ t, kind: L.punch ? 'punch' : kind === 'big' ? 'big' : 'line' });
+        t += Math.max(0.85, 0.3 + [...L.t].length / CPS) + (kind !== 'normal' ? 0.35 : 0);
+      }
+      t += b.hold ?? 0.7;
+      // stack rows around the beat's centre line
+      let h = 0;
+      blocks.forEach((bl, i) => { h += bl.rows.length * bl.size * 1.42 + (i ? 10 : 0); });
+      let y = b.cy - h / 2;
+      blocks.forEach(bl => {
+        bl.rows.forEach((r, ri) => {
+          y += bl.size * 1.42;
+          let x = X0;
+          const chars = r.map((c, i) => { const o = { ...c, x, i }; x += c.w; return o; });
+          beat.rows.push({ kind: bl.kind, size: bl.size, weight: bl.weight, at: bl.at + ri * 0.25,
+                           y: y - bl.size * 0.32, chars, width: x - X0, shake: bl.shake, punch: bl.punch });
+        });
+        y += 10;
+      });
+    }
+    beat.end = beat.last ? t + 0.6 : t + 0.45;
+    beats.push(beat);
+    t = beat.end + 0.08;
+  }
+  const duration = beats[beats.length - 1].end + 0.6;
+  return { beats, events, duration };
+}
+
+// ------------------------------------------------------------- background pieces
+const SHAPES = Array.from({ length: 110 }, (_, i) => ({
+  x: hash(i, 1) * W, y: hash(i, 2) * H, r: 18 + 46 * hash(i, 3) ** 2,
+  type: Math.floor(hash(i, 4) * 3), col: ['#FF6B6B', '#4DABF7', '#FFD24A', '#69DB7C', '#B197FC'][Math.floor(hash(i, 5) * 5)],
+  sp: 0.2 + hash(i, 6) * 0.6, ph: hash(i, 7) * TAU,
+}));
+const SUBJECT = { x: 540, y: 1330, r: 78, type: 0, col: '#FF5252', sp: 0.4, ph: 0 };
+function drawShape(s, t, alpha) {
+  const x = s.x + Math.sin(t * s.sp + s.ph) * 18, y = s.y + Math.cos(t * s.sp * 0.8 + s.ph) * 14;
+  ctx.globalAlpha = alpha; ctx.fillStyle = s.col; ctx.strokeStyle = s.col; ctx.lineWidth = 5;
+  ctx.beginPath();
+  if (s.type === 0) { ctx.arc(x, y, s.r, 0, TAU); ctx.fill(); }
+  else if (s.type === 1) { ctx.roundRect(x - s.r, y - s.r, s.r * 2, s.r * 2, s.r * 0.25); ctx.stroke(); }
+  else { const a = t * 0.3 * s.sp + s.ph; for (let k = 0; k < 3; k++) { const ang = a + k * TAU / 3; ctx[k ? 'lineTo' : 'moveTo'](x + Math.cos(ang) * s.r, y + Math.sin(ang) * s.r); } ctx.closePath(); ctx.fill(); }
+}
+
+function drawFeed(t, a) {
+  if (a <= 0.003) return;
+  ctx.save();
+  const cardH = 520, gap = 44, period = cardH + gap;
+  const off = (t * 460 + Math.sin(t * 1.1) * 120) % period;
+  for (let k = -1; k < 5; k++) {
+    const y = k * period - off + 120, idx = Math.floor((t * 460 + Math.sin(t * 1.1) * 120) / period) + k;
+    ctx.globalAlpha = a * 0.5;
+    ctx.fillStyle = 'rgba(255,255,255,0.06)';
+    ctx.beginPath(); ctx.roundRect(150, y, 780, cardH, 28); ctx.fill();
+    const hue = Math.floor(hash(idx, 11) * 360);
+    const g = ctx.createLinearGradient(150, y, 930, y + 330);
+    g.addColorStop(0, `hsla(${hue},70%,55%,0.55)`); g.addColorStop(1, `hsla(${(hue + 60) % 360},70%,40%,0.35)`);
+    ctx.fillStyle = g; ctx.beginPath(); ctx.roundRect(170, y + 20, 740, 330, 20); ctx.fill();
+    ctx.fillStyle = 'rgba(255,255,255,0.16)';
+    ctx.beginPath(); ctx.roundRect(170, y + 378, 520 * (0.6 + 0.4 * hash(idx, 12)), 26, 13); ctx.fill();
+    ctx.beginPath(); ctx.roundRect(170, y + 424, 380 * (0.5 + 0.5 * hash(idx, 13)), 26, 13); ctx.fill();
+    ctx.beginPath(); ctx.arc(196, y + 484, 18, 0, TAU); ctx.fill();
+    ctx.fillStyle = 'rgba(255,82,82,0.5)';
+    ctx.beginPath(); ctx.arc(880, y + 484, 14, 0, TAU); ctx.fill();
+  }
+  ctx.restore();
+}
+
+// viewfinder rectangle: fixed in the lens scene, grows to full frame in the reveal scene
+function lensRect(t) {
+  const small = { x: 190, y: 1130, w: 700, h: 400 };
+  const rv = TL.beats.find(b => b.scene === 'reveal');
+  const u = easeOut((t - rv.start + 0.2) / 1.3);
+  const wob = (1 - u) * 6;
+  return {
+    x: lerp(small.x, -20, u) + Math.sin(t * 1.3) * wob, y: lerp(small.y, -20, u) + Math.cos(t * 1.7) * wob,
+    w: lerp(small.w, W + 40, u), h: lerp(small.h, H + 40, u), u,
+  };
+}
+function drawLens(t, a) {
+  if (a <= 0.003) return;
+  const r = lensRect(t);
+  ctx.save();
+  SHAPES.forEach(s => drawShape(s, t, a * 0.05));
+  ctx.beginPath(); ctx.rect(r.x, r.y, r.w, r.h); ctx.clip();
+  const inside = lerp(0.95, 0.38, smooth(0.6, 1, r.u));
+  SHAPES.forEach(s => drawShape(s, t, a * inside));
+  drawShape(SUBJECT, t, a * lerp(1, 0.5, smooth(0.6, 1, r.u)));
+  ctx.restore();
+  // frame corners + REC
+  const fa = a * (1 - smooth(0.55, 0.95, r.u));
+  if (fa > 0.003) {
+    ctx.save(); ctx.globalAlpha = fa; ctx.strokeStyle = '#fff'; ctx.lineWidth = 6; ctx.lineCap = 'round';
+    const L = 56;
+    [[r.x, r.y, 1, 1], [r.x + r.w, r.y, -1, 1], [r.x, r.y + r.h, 1, -1], [r.x + r.w, r.y + r.h, -1, -1]].forEach(([x, y, sx, sy]) => {
+      ctx.beginPath(); ctx.moveTo(x + sx * L, y); ctx.lineTo(x, y); ctx.lineTo(x, y + sy * L); ctx.stroke();
+    });
+    ctx.fillStyle = RED; ctx.globalAlpha = fa * (Math.sin(t * 6) > -0.2 ? 1 : 0.15);
+    ctx.beginPath(); ctx.arc(r.x + 44, r.y + 44, 11, 0, TAU); ctx.fill();
+    ctx.globalAlpha = fa; ctx.fillStyle = '#fff'; ctx.font = `700 30px ${SANS}`;
+    ctx.fillText('REC', r.x + 66, r.y + 55);
+    ctx.lineWidth = 2; ctx.globalAlpha = fa * 0.6;
+    const cx = r.x + r.w / 2, cy = r.y + r.h / 2;
+    ctx.beginPath(); ctx.moveTo(cx - 22, cy); ctx.lineTo(cx + 22, cy); ctx.moveTo(cx, cy - 22); ctx.lineTo(cx, cy + 22); ctx.stroke();
+    ctx.restore();
+  }
+}
+
+// ------------------------------------------------------------- text
+function drawRows(t, beat) {
+  const ex = beat.last ? smooth(beat.end - 0.6, beat.end, t) : smooth(beat.end - 0.45, beat.end, t);
+  if (t < beat.start - 0.05 || ex >= 1) return;
+  ctx.save();
+  ctx.textBaseline = 'alphabetic';
+  for (const r of beat.rows) {
+    if (beat.list) { drawListRow(t, r, ex); continue; }
+    if (t < r.at) continue;
+    ctx.font = `${r.weight} ${r.size}px ${SANS}`;
+    // punch line: slam in from large scale
+    ctx.save();
+    if (r.punch) {
+      const k = easeBack((t - r.at) / 0.32);
+      const s = lerp(2.2, 1, k);
+      const cx = X0 + r.width / 2, cy = r.y - r.size * 0.35;
+      ctx.translate(cx, cy); ctx.scale(s, s); ctx.translate(-cx, -cy);
+    }
+    let sx = 0;
+    if (r.shake) sx = Math.sin((t - r.at) * 70) * 12 * Math.exp(-(t - r.at) * 5) * (t > r.at ? 1 : 0);
+    // highlight swipe under keywords
+    const hl = r.chars.filter(c => c.hl);
+    if (hl.length) {
+      const hs = r.at + hl[0].i * 0.035 + 0.15;
+      const k = easeOut((t - hs) / 0.45);
+      if (k > 0) {
+        const x0 = hl[0].x, x1 = hl[hl.length - 1].x + hl[hl.length - 1].w;
+        ctx.globalAlpha = (1 - ex) * 0.95;
+        ctx.fillStyle = 'rgba(255,210,74,0.28)';
+        ctx.fillRect(x0 - 6 + sx, r.y - r.size * 0.36, (x1 - x0 + 12) * k, r.size * 0.42);
+      }
+    }
+    for (const c of r.chars) {
+      const ct = r.at + c.i * (r.punch ? 0 : 0.035);
+      const k = clamp((t - ct) / 0.28);
+      if (k <= 0) continue;
+      const e = easeOut(k);
+      ctx.globalAlpha = e * (1 - ex);
+      const blur = (1 - e) * 9 + ex * 10;
+      ctx.filter = blur > 0.05 ? `blur(${blur.toFixed(2)}px)` : 'none';
+      ctx.fillStyle = r.punch ? YEL : c.hl ? YEL : INK;
+      if (r.punch || r.kind === 'big') { ctx.shadowColor = r.punch ? 'rgba(255,82,82,0.55)' : 'rgba(0,0,0,0.6)'; ctx.shadowBlur = 30; }
+      ctx.fillText(c.ch, c.x + sx, r.y + (1 - e) * 30 - ex * 46);
+      ctx.shadowBlur = 0;
+    }
+    ctx.filter = 'none';
+    ctx.restore();
+  }
+  ctx.restore();
+}
+
+function drawListRow(t, r, ex) {
+  const k = easeOut((t - r.at) / 0.45);
+  if (k <= 0) return;
+  ctx.save();
+  ctx.globalAlpha = k * (1 - ex);
+  const dy = (1 - k) * 34 - ex * 40;
+  const blur = (1 - k) * 8 + ex * 10;
+  ctx.filter = blur > 0.05 ? `blur(${blur.toFixed(2)}px)` : 'none';
+  if (r.kind === 'title') {
+    ctx.font = `700 ${r.size}px ${SANS}`; ctx.fillStyle = INK;
+    ctx.fillText(r.text, X0, r.y + dy);
+    ctx.fillStyle = YEL; ctx.fillRect(X0, r.y + 46 + dy, 120 * easeOut((t - r.at - 0.2) / 0.6), 8);
+  } else if (r.kind === 'item') {
+    const x = X0 + (1 - k) * -30;
+    ctx.fillStyle = 'rgba(255,255,255,0.06)';
+    ctx.beginPath(); ctx.roundRect(x - 20, r.y + dy - 78, 892, 106, 22); ctx.fill();
+    ctx.font = `900 44px ${SANS}`; ctx.fillStyle = YEL;
+    ctx.fillText(String(r.idx + 1).padStart(2, '0'), x + 8, r.y + dy - 8);
+    ctx.font = `700 ${r.size}px ${SANS}`; ctx.fillStyle = INK;
+    ctx.fillText(r.text, x + 104, r.y + dy - 4);
+    // check mark draws itself
+    const c = easeOut((t - r.at - 0.25) / 0.35);
+    if (c > 0) {
+      ctx.strokeStyle = YEL; ctx.lineWidth = 7; ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+      const bx = x + 812, by = r.y + dy - 26;
+      ctx.beginPath(); ctx.moveTo(bx - 22, by);
+      if (c < 0.4) ctx.lineTo(bx - 22 + 14 * (c / 0.4), by + 14 * (c / 0.4));
+      else { ctx.lineTo(bx - 8, by + 14); ctx.lineTo(bx - 8 + 30 * ((c - 0.4) / 0.6), by + 14 - 32 * ((c - 0.4) / 0.6)); }
+      ctx.stroke();
+    }
+  } else {
+    ctx.font = `400 ${r.size}px ${SANS}`; ctx.fillStyle = 'rgba(244,242,236,0.78)';
+    ctx.fillText(r.text, X0, r.y + dy);
+  }
+  ctx.restore();
+}
+
+// ------------------------------------------------------------- grain
+const GRAIN = [0, 1, 2, 3].map(k => {
+  const s = document.createElement('canvas'); s.width = s.height = 256;
+  const g = s.getContext('2d'); const img = g.createImageData(256, 256);
+  for (let i = 0; i < 65536; i++) { const v = hash(i, k + 70) * 255; img.data.set([v, v, v, 255], i * 4); }
+  g.putImageData(img, 0, 0); return s;
+});
+
+// ------------------------------------------------------------- frame
+function sceneAlpha(t, name) {
+  let a = 0;
+  for (const b of TL.beats) if (b.scene === name) a = Math.max(a, win(t, b.start, b.end, 0.5));
+  return a;
+}
+function renderFrame(t) {
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.globalAlpha = 1; ctx.filter = 'none'; ctx.globalCompositeOperation = 'source-over';
+  const punchB = TL.beats[TL.beats.length - 1];
+  const punchRow = punchB.rows.find(r => r.punch);
+  const sinceP = t - punchRow.at;
+
+  // camera shake on the punch line
+  if (sinceP > 0) {
+    const amp = 22 * Math.exp(-sinceP * 6);
+    ctx.translate(Math.sin(sinceP * 83) * amp, Math.cos(sinceP * 71) * amp);
+  }
+
+  // base background with slow coloured glows
+  const dark = Math.max(sceneAlpha(t, 'dark'), sceneAlpha(t, 'punch'));
+  ctx.fillStyle = '#0c0c10'; ctx.fillRect(-40, -40, W + 80, H + 80);
+  const g1 = ctx.createRadialGradient(200 + Math.sin(t * 0.3) * 120, 420, 0, 200, 420, 900);
+  g1.addColorStop(0, `rgba(255,170,60,${0.16 * (1 - dark)})`); g1.addColorStop(1, 'rgba(0,0,0,0)');
+  ctx.fillStyle = g1; ctx.fillRect(0, 0, W, H);
+  const g2 = ctx.createRadialGradient(880, 1500 + Math.cos(t * 0.25) * 120, 0, 880, 1500, 1000);
+  g2.addColorStop(0, `rgba(60,140,255,${0.14 * (1 - dark)})`); g2.addColorStop(1, 'rgba(0,0,0,0)');
+  ctx.fillStyle = g2; ctx.fillRect(0, 0, W, H);
+  if (dark > 0) {
+    const g3 = ctx.createRadialGradient(W / 2, 900, 0, W / 2, 900, 1100);
+    g3.addColorStop(0, `rgba(255,60,60,${0.13 * dark})`); g3.addColorStop(1, 'rgba(0,0,0,0)');
+    ctx.fillStyle = g3; ctx.fillRect(0, 0, W, H);
+  }
+
+  // scene visuals
+  drawFeed(t, sceneAlpha(t, 'feed'));
+  drawLens(t, Math.max(sceneAlpha(t, 'lens'), sceneAlpha(t, 'reveal')));
+
+  // readability scrim behind the text block
+  const sg = ctx.createLinearGradient(0, 380, 0, 1350);
+  sg.addColorStop(0, 'rgba(12,12,16,0)'); sg.addColorStop(0.3, 'rgba(12,12,16,0.72)');
+  sg.addColorStop(0.7, 'rgba(12,12,16,0.72)'); sg.addColorStop(1, 'rgba(12,12,16,0)');
+  ctx.fillStyle = sg; ctx.fillRect(0, 380, W, 970);
+
+  // punch burst
+  if (sinceP > 0 && sinceP < 1.2) {
+    ctx.save();
+    const cx = X0 + punchRow.width / 2, cy = punchRow.y - punchRow.size * 0.35;
+    ctx.translate(cx, cy);
+    ctx.strokeStyle = YEL; ctx.lineCap = 'round';
+    for (let i = 0; i < 18; i++) {
+      const ang = i / 18 * TAU + hash(i, 31) * 0.2;
+      const r0 = 200 + 520 * easeOut(sinceP / 0.5), r1 = r0 + 90 * (1 - sinceP / 1.2);
+      ctx.globalAlpha = (1 - sinceP / 1.2) * 0.8; ctx.lineWidth = 8 * (1 - sinceP / 1.2) + 1;
+      ctx.beginPath(); ctx.moveTo(Math.cos(ang) * r0, Math.sin(ang) * r0 * 0.8);
+      ctx.lineTo(Math.cos(ang) * r1, Math.sin(ang) * r1 * 0.8); ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  for (const b of TL.beats) drawRows(t, b);
+
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  // header: series tag + progress bar
+  const hd = smooth(0.2, 0.9, t) * (1 - smooth(TL.duration - 0.8, TL.duration - 0.2, t));
+  ctx.save(); ctx.globalAlpha = hd;
+  ctx.font = `500 34px ${SANS}`; ctx.letterSpacing = '10px'; ctx.textAlign = 'center'; ctx.fillStyle = 'rgba(244,242,236,0.7)';
+  ctx.fillText('前 因 后 果', W / 2 + 5, 392);
+  ctx.letterSpacing = '0px';
+  ctx.fillStyle = 'rgba(255,210,74,0.8)'; ctx.fillRect(W / 2 - 230, 380, 90, 3); ctx.fillRect(W / 2 + 140, 380, 90, 3);
+  ctx.fillStyle = 'rgba(255,255,255,0.12)'; ctx.fillRect(X0, 300, W - X0 * 2, 6);
+  ctx.fillStyle = YEL; ctx.fillRect(X0, 300, (W - X0 * 2) * clamp(t / TL.duration), 6);
+  ctx.restore();
+
+  // flash on punch
+  if (sinceP > 0 && sinceP < 0.25) { ctx.globalAlpha = 0.35 * (1 - sinceP / 0.25); ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, W, H); ctx.globalAlpha = 1; }
+
+  // vignette + grain + fades
+  const vg = ctx.createRadialGradient(W / 2, H / 2, W * 0.45, W / 2, H / 2, H * 0.75);
+  vg.addColorStop(0, 'rgba(0,0,0,0)'); vg.addColorStop(1, 'rgba(0,0,0,0.55)');
+  ctx.fillStyle = vg; ctx.fillRect(0, 0, W, H);
+  ctx.globalAlpha = 0.04; ctx.fillStyle = ctx.createPattern(GRAIN[Math.floor(t * 24) % 4], 'repeat'); ctx.fillRect(0, 0, W, H);
+  const black = (1 - smooth(0, 0.35, t)) + smooth(TL.duration - 0.5, TL.duration, t);
+  if (black > 0) { ctx.globalAlpha = clamp(black); ctx.fillStyle = '#000'; ctx.fillRect(0, 0, W, H); }
+  ctx.globalAlpha = 1;
+}
+
+// ------------------------------------------------------------- boot
+(async () => {
+  try { await Promise.all([900, 700, 500, 400].map(w => document.fonts.load(`${w} 60px ${SANS}`))); } catch (e) {}
+  TL = buildTimeline();
+  window.TIMELINE = {
+    duration: TL.duration, events: TL.events,
+    beats: TL.beats.map(b => ({ scene: b.scene, start: b.start, end: b.end })),
+  };
+  window.DURATION = TL.duration;
+  window.renderFrame = renderFrame;
+  renderFrame(0);
+  window.__ready = true;
+  if (new URLSearchParams(location.search).has('render')) { document.getElementById('hint').remove(); return; }
+  renderFrame(2.5);
+  let start = null, audio = null;
+  cv.addEventListener('click', () => {
+    if (!audio) audio = new Audio('audio.wav');
+    audio.currentTime = 0; audio.play().catch(() => {});
+    start = performance.now(); document.getElementById('hint').style.display = 'none';
+  });
+  const loop = now => { if (start !== null) renderFrame(Math.min((now - start) / 1000, TL.duration)); requestAnimationFrame(loop); };
+  requestAnimationFrame(loop);
+})();
+</script>
+</body>
+</html>
