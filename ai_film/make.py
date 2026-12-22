@@ -132,7 +132,7 @@ if __name__ == "__main__":
     import sound; sound.build("audio.wav", DUR, SHOTS)
     jobs = [(k, i, min(i + 10, b[k + 1])) for k in range(len(SHOTS)) for i in range(b[k], b[k + 1], 10)]
     ff = subprocess.Popen(["ffmpeg", "-y", "-v", "error", "-f", "rawvideo", "-pix_fmt", "bgr24", "-s", f"{W}x{H}", "-r", str(FPS), "-i", "-", "-i", "audio.wav",
-         "-c:v", "libx264", "-preset", "slow", "-crf", "24", "-tune", "grain", "-pix_fmt", "yuv420p", "-vf", "scale=out_color_matrix=bt709", "-colorspace", "bt709", "-color_primaries", "bt709",
+         "-c:v", "libx264", "-preset", "slow", "-crf", "26", "-tune", "grain", "-pix_fmt", "yuv420p", "-vf", "scale=out_color_matrix=bt709", "-colorspace", "bt709", "-color_primaries", "bt709",
          "-color_trc", "bt709", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", "film.mp4"], stdin=subprocess.PIPE)
     with Pool(4) as p:
         for o in p.imap(work, jobs): [ff.stdin.write(x) for x in o]
